@@ -2,7 +2,7 @@
 
 Phase 2 service of the multi-vendor microservice e-commerce platform.
 Independent repo / independent database / independent deploy.
-Health port **8090**, gRPC port **50060** (planned; contracts in master repo).
+Health port **8090**, gRPC port **50060** (`ShippingService`, contracts/shipping.proto).
 
 ## Responsibilities
 - **Delivery zones** (name + areas/districts list) and **delivery charges**:
@@ -28,14 +28,56 @@ Health port **8090**, gRPC port **50060** (planned; contracts in master repo).
   `shipping:read` see their own shipment unmasked.
 - Events via transactional outbox: `shipment.created`,
   `shipment.status_changed` (assignment is audit-history only in Phase 2).
+  Payloads match `master/contracts/events/*.json` (domain `created` ->
+  `pending`, `failed` -> `failed_attempt`). Consumes
+  `order.status_changed`: when an order is shipped, a shipment is ensured
+  to exist (safety net; normally order-service creates it on order
+  confirmation via `CreateShipment`, which is idempotent by order).
+
+## gRPC + events wiring
+
+- Proto contracts are vendored in `contracts/` (master repo is the source
+  of truth - see `contracts/README.md`), loaded with `@grpc/proto-loader`
+  (`keepCase: false, longs: String, enums: String, defaults: true,
+  oneofs: true`) and served with `@grpc/grpc-js` on `0.0.0.0:GRPC_PORT`.
+  Every rpc in `shipping.proto` is implemented: `ListDeliveryZones`,
+  `CreateDeliveryZone`, `UpdateDeliveryZone`, `DeleteDeliveryZone`,
+  `QuoteDeliveryCharge`, `CreateShipment`, `GetShipment`,
+  `ListStoreShipments`, `AssignDeliveryPerson`, `UpdateShipmentStatus`,
+  `ListMyDeliveries`. The proto `DeliveryZone` merges zone geography with
+  the resolved charge (store override -> platform default); creating a
+  zone with a `store_id` sets that store's charge. Domain status
+  `created` maps to proto `PENDING` (or `ASSIGNED` once a rider is set);
+  `failed` maps to `FAILED_ATTEMPT`. `UpdateShipmentStatus` to `ASSIGNED`
+  is rejected - use `AssignDeliveryPerson`.
+- **Caller identity** arrives in gRPC metadata: `x-user-id`,
+  `x-permissions`, `x-store-ids`, `x-roles` (comma-separated). Deadline
+  `GRPC_DEADLINE_MS` (default 5000) for outbound calls. Error mapping:
+  NOT_FOUND / INVALID_ARGUMENT / PERMISSION_DENIED / FAILED_PRECONDITION /
+  ALREADY_EXISTS / UNAVAILABLE (peer down, safe message) / INTERNAL.
+- **Peers are opt-in by env**: `ORDER_SERVICE_ADDR` (default
+  `localhost:50058`) is used only when explicitly set. `CreateShipment`
+  reads the address/charge/COD snapshot from order-service `GetOrder`;
+  without it (standalone stub), creation for an unknown order fails with
+  FAILED_PRECONDITION explaining the missing configuration - the snapshot
+  is never taken from the client.
+- **Events**: envelope `{eventId, eventType, occurredAt, version: 1,
+  producer, payload}`, RabbitMQ topic exchange `platform.events`, routing
+  key = event type, persistent, publisher confirms. Postgres mode uses
+  the outbox relay (`OUTBOX_POLL_MS`, default 2000); in-memory mode
+  publishes directly; without `RABBITMQ_URL` publishing is a no-op logger
+  (outbox rows accumulate). The `order.status_changed` consumer (queue
+  `shipping-service.events`) starts only when `RABBITMQ_URL` is set.
+  **Not verified against a live RabbitMQ broker** - tested with fakes.
 
 ## Run locally
 ```bash
 cp .env.example .env   # or leave DATABASE_URL unset for in-memory dev mode
 npm install
 psql "$DATABASE_URL" -f migrations/001_init.sql
+psql "$DATABASE_URL" -f migrations/002_grpc_events.sql
 npm run dev            # health: GET http://localhost:8090/healthz
-npm test               # node:test unit suite (in-memory store)
+npm test               # unit + gRPC handler/provider/consumer tests
 ```
 
 ## Rules
@@ -46,6 +88,9 @@ npm test               # node:test unit suite (in-memory store)
 - No secrets in code; configuration via environment only.
 
 ## Limitations (Phase 2 sandbox)
-- gRPC server not wired yet (interface/service layer only, like Phase 1);
-  the outbox relay worker is still TODO. In-memory mode loses data on
-  restart and is for dev/tests only.
+- In-memory mode loses data on restart and is for dev/tests only;
+  standalone `CreateShipment` needs `ORDER_SERVICE_ADDR` (or a seeded
+  snapshot in tests) because the snapshot comes from the order.
+- Postgres paths and the RabbitMQ publisher/consumer are typechecked and
+  unit-tested with fakes, not exercised against a live database/broker
+  in the sandbox.

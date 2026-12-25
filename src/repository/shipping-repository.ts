@@ -16,12 +16,16 @@ export interface ShipmentFilter {
   customerId?: string;
   deliveryPersonId?: string;
   storeId?: string;
+  orderId?: string;
+  status?: ShipmentStatus;
   limit: number;
   offset: number;
 }
 
 export interface ShippingStore {
   createZone(zone: DeliveryZone): Promise<DeliveryZone>;
+  updateZone(zone: DeliveryZone): Promise<DeliveryZone>;
+  deleteZone(zoneId: string): Promise<void>;
   listZones(): Promise<DeliveryZone[]>;
   getZone(zoneId: string): Promise<DeliveryZone | null>;
   /** Insert or replace the charge row for (zone, store|null). */
@@ -34,7 +38,10 @@ export interface ShippingStore {
     event: DomainEvent,
   ): Promise<Shipment>;
   getShipment(shipmentId: string): Promise<Shipment | null>;
+  /** Shipment for an order, for idempotent creation (one per order). */
+  getShipmentByOrderId(orderId: string): Promise<Shipment | null>;
   listShipments(filter: ShipmentFilter): Promise<Shipment[]>;
+  countShipments(filter: Omit<ShipmentFilter, "limit" | "offset">): Promise<number>;
   /** Shipment update + audit history + optional outbox event, atomically. */
   updateShipment(
     shipment: Shipment,
@@ -52,6 +59,12 @@ function toZone(r: Row): DeliveryZone {
     name: r.name as string,
     areas: (r.areas as string[]) ?? [],
     isActive: r.is_active as boolean,
+    storeId: (r.store_id as string | null) ?? null,
+    divisions: (r.divisions as string[]) ?? [],
+    districts: (r.districts as string[]) ?? [],
+    estimatedDaysMin: Number(r.estimated_days_min ?? 0),
+    estimatedDaysMax: Number(r.estimated_days_max ?? 0),
+    sortOrder: Number(r.sort_order ?? 0),
     createdAt: r.created_at as Date,
     updatedAt: r.updated_at as Date,
   };
@@ -88,11 +101,16 @@ function toShipment(r: Row): Shipment {
       city: r.city as string,
       district: r.district as string,
       postalCode: (r.postal_code as string | null) ?? null,
+      division: (r.division as string | null) ?? "",
+      area: (r.area as string | null) ?? "",
     },
     codAmountMinor: Number(r.cod_amount_minor),
+    deliveryChargeMinor: Number(r.delivery_charge_minor ?? 0),
+    trackingCode: (r.tracking_code as string | null) ?? "", 
     currency: r.currency as string,
     status: r.status as ShipmentStatus,
     deliveryPersonId: (r.delivery_person_id as string | null) ?? null,
+    assignedAt: (r.assigned_at as Date | null) ?? null,
     createdAt: r.created_at as Date,
     updatedAt: r.updated_at as Date,
     deliveredAt: (r.delivered_at as Date | null) ?? null,
@@ -111,14 +129,17 @@ function toHistory(r: Row): ShipmentHistoryEntry {
   };
 }
 
-const ZONE_COLUMNS = "id, name, areas, is_active, created_at, updated_at";
+const ZONE_COLUMNS =
+  "id, name, areas, is_active, store_id, divisions, districts, " +
+  "estimated_days_min, estimated_days_max, sort_order, created_at, updated_at";
 const CHARGE_COLUMNS =
   "id, zone_id, store_id, charge_minor, free_delivery_threshold_minor, " +
   "currency, created_at, updated_at";
 const SHIPMENT_COLUMNS =
   "id, order_id, store_id, customer_id, zone_id, recipient_name, phone, " +
-  "line1, line2, city, district, postal_code, cod_amount_minor, currency, " +
-  "status, delivery_person_id, created_at, updated_at, delivered_at";
+  "line1, line2, city, district, postal_code, division, area, " +
+  "cod_amount_minor, delivery_charge_minor, tracking_code, currency, " +
+  "status, delivery_person_id, assigned_at, created_at, updated_at, delivered_at";
 const HISTORY_COLUMNS =
   "id, shipment_id, from_status, to_status, actor_id, note, created_at";
 
@@ -127,18 +148,48 @@ export class PostgresShippingRepository implements ShippingStore {
 
   async createZone(zone: DeliveryZone): Promise<DeliveryZone> {
     const { rows } = await this.pool.query(
-      `INSERT INTO delivery_zones (id, name, areas, is_active)
-       VALUES ($1, $2, $3::jsonb, $4)
+      `INSERT INTO delivery_zones
+         (id, name, areas, is_active, store_id, divisions, districts,
+          estimated_days_min, estimated_days_max, sort_order)
+       VALUES ($1, $2, $3::jsonb, $4, $5, $6::jsonb, $7::jsonb, $8, $9, $10)
        RETURNING ${ZONE_COLUMNS}`,
-      [zone.id, zone.name, JSON.stringify(zone.areas), zone.isActive],
+      [
+        zone.id, zone.name, JSON.stringify(zone.areas), zone.isActive,
+        zone.storeId, JSON.stringify(zone.divisions),
+        JSON.stringify(zone.districts), zone.estimatedDaysMin,
+        zone.estimatedDaysMax, zone.sortOrder,
+      ],
     );
     return toZone(rows[0]);
+  }
+
+  async updateZone(zone: DeliveryZone): Promise<DeliveryZone> {
+    const { rows } = await this.pool.query(
+      `UPDATE delivery_zones SET
+         name = $2, areas = $3::jsonb, is_active = $4, divisions = $5::jsonb,
+         districts = $6::jsonb, estimated_days_min = $7,
+         estimated_days_max = $8, sort_order = $9, updated_at = now()
+       WHERE id = $1
+       RETURNING ${ZONE_COLUMNS}`,
+      [
+        zone.id, zone.name, JSON.stringify(zone.areas), zone.isActive,
+        JSON.stringify(zone.divisions), JSON.stringify(zone.districts),
+        zone.estimatedDaysMin, zone.estimatedDaysMax, zone.sortOrder,
+      ],
+    );
+    if (!rows[0]) throw new Error(`Delivery zone not found: ${zone.id}`);
+    return toZone(rows[0]);
+  }
+
+  async deleteZone(zoneId: string): Promise<void> {
+    // Charges cascade via FK; shipments keep zone_id SET NULL.
+    await this.pool.query(`DELETE FROM delivery_zones WHERE id = $1`, [zoneId]);
   }
 
   async listZones(): Promise<DeliveryZone[]> {
     const { rows } = await this.pool.query(
       `SELECT ${ZONE_COLUMNS} FROM delivery_zones
-        WHERE is_active ORDER BY name ASC`,
+        ORDER BY sort_order ASC, name ASC`,
     );
     return rows.map(toZone);
   }
@@ -195,17 +246,20 @@ export class PostgresShippingRepository implements ShippingStore {
       const { rows } = await client.query(
         `INSERT INTO shipments
            (id, order_id, store_id, customer_id, zone_id, recipient_name,
-            phone, line1, line2, city, district, postal_code,
-            cod_amount_minor, currency, status, delivery_person_id)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+            phone, line1, line2, city, district, postal_code, division, area,
+            cod_amount_minor, delivery_charge_minor, tracking_code, currency,
+            status, delivery_person_id, assigned_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)
          RETURNING ${SHIPMENT_COLUMNS}`,
         [
           shipment.id, shipment.orderId, shipment.storeId, shipment.customerId,
           shipment.zoneId, shipment.address.recipientName, shipment.address.phone,
           shipment.address.line1, shipment.address.line2, shipment.address.city,
           shipment.address.district, shipment.address.postalCode,
-          shipment.codAmountMinor, shipment.currency, shipment.status,
-          shipment.deliveryPersonId,
+          shipment.address.division, shipment.address.area,
+          shipment.codAmountMinor, shipment.deliveryChargeMinor,
+          shipment.trackingCode, shipment.currency, shipment.status,
+          shipment.deliveryPersonId, shipment.assignedAt,
         ],
       );
       await this.insertHistory(client, history);
@@ -228,23 +282,57 @@ export class PostgresShippingRepository implements ShippingStore {
     return rows[0] ? toShipment(rows[0]) : null;
   }
 
+  async getShipmentByOrderId(orderId: string): Promise<Shipment | null> {
+    const { rows } = await this.pool.query(
+      `SELECT ${SHIPMENT_COLUMNS} FROM shipments WHERE order_id = $1
+        ORDER BY created_at ASC LIMIT 1`,
+      [orderId],
+    );
+    return rows[0] ? toShipment(rows[0]) : null;
+  }
+
   async listShipments(filter: ShipmentFilter): Promise<Shipment[]> {
     const { rows } = await this.pool.query(
       `SELECT ${SHIPMENT_COLUMNS} FROM shipments
         WHERE ($1::uuid IS NULL OR customer_id = $1)
           AND ($2::uuid IS NULL OR delivery_person_id = $2)
           AND ($3::uuid IS NULL OR store_id = $3)
+          AND ($4::uuid IS NULL OR order_id = $4)
+          AND ($5::text IS NULL OR status = $5)
         ORDER BY created_at DESC
-        LIMIT $4 OFFSET $5`,
+        LIMIT $6 OFFSET $7`,
       [
         filter.customerId ?? null,
         filter.deliveryPersonId ?? null,
         filter.storeId ?? null,
-        Math.min(filter.limit, 50),
+        filter.orderId ?? null,
+        filter.status ?? null,
+        Math.min(filter.limit, 100),
         Math.max(filter.offset, 0),
       ],
     );
     return rows.map(toShipment);
+  }
+
+  async countShipments(
+    filter: Omit<ShipmentFilter, "limit" | "offset">,
+  ): Promise<number> {
+    const { rows } = await this.pool.query(
+      `SELECT COUNT(*)::int AS total FROM shipments
+        WHERE ($1::uuid IS NULL OR customer_id = $1)
+          AND ($2::uuid IS NULL OR delivery_person_id = $2)
+          AND ($3::uuid IS NULL OR store_id = $3)
+          AND ($4::uuid IS NULL OR order_id = $4)
+          AND ($5::text IS NULL OR status = $5)`,
+      [
+        filter.customerId ?? null,
+        filter.deliveryPersonId ?? null,
+        filter.storeId ?? null,
+        filter.orderId ?? null,
+        filter.status ?? null,
+      ],
+    );
+    return Number(rows[0].total);
   }
 
   async updateShipment(
@@ -260,10 +348,14 @@ export class PostgresShippingRepository implements ShippingStore {
            status = $2,
            delivery_person_id = $3,
            delivered_at = $4,
+           assigned_at = $5,
            updated_at = now()
          WHERE id = $1
          RETURNING ${SHIPMENT_COLUMNS}`,
-        [shipment.id, shipment.status, shipment.deliveryPersonId, shipment.deliveredAt],
+        [
+          shipment.id, shipment.status, shipment.deliveryPersonId,
+          shipment.deliveredAt, shipment.assignedAt,
+        ],
       );
       if (!rows[0]) throw new Error(`Shipment not found: ${shipment.id}`);
       await this.insertHistory(client, history);

@@ -23,10 +23,26 @@ export class InMemoryShippingStore implements ShippingStore {
     return zone;
   }
 
+  async updateZone(zone: DeliveryZone): Promise<DeliveryZone> {
+    if (!this.zones.has(zone.id)) {
+      throw new Error(`Delivery zone not found: ${zone.id}`);
+    }
+    const saved = { ...zone, updatedAt: new Date() };
+    this.zones.set(zone.id, saved);
+    return saved;
+  }
+
+  async deleteZone(zoneId: string): Promise<void> {
+    this.zones.delete(zoneId);
+    for (const [key, charge] of this.charges) {
+      if (charge.zoneId === zoneId) this.charges.delete(key);
+    }
+  }
+
   async listZones(): Promise<DeliveryZone[]> {
-    return [...this.zones.values()]
-      .filter((z) => z.isActive)
-      .sort((a, b) => a.name.localeCompare(b.name));
+    return [...this.zones.values()].sort(
+      (a, b) => a.sortOrder - b.sortOrder || a.name.localeCompare(b.name),
+    );
   }
 
   async getZone(zoneId: string): Promise<DeliveryZone | null> {
@@ -62,15 +78,38 @@ export class InMemoryShippingStore implements ShippingStore {
     return this.shipments.get(shipmentId) ?? null;
   }
 
-  async listShipments(filter: ShipmentFilter): Promise<Shipment[]> {
+  async getShipmentByOrderId(orderId: string): Promise<Shipment | null> {
+    const matches = [...this.shipments.values()]
+      .filter((s) => s.orderId === orderId)
+      .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
+    return matches[0] ?? null;
+  }
+
+  private filterShipments(
+    filter: Omit<ShipmentFilter, "limit" | "offset">,
+  ): Shipment[] {
     return [...this.shipments.values()]
       .filter((s) => !filter.customerId || s.customerId === filter.customerId)
       .filter(
         (s) => !filter.deliveryPersonId || s.deliveryPersonId === filter.deliveryPersonId,
       )
       .filter((s) => !filter.storeId || s.storeId === filter.storeId)
-      .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
-      .slice(Math.max(filter.offset, 0), Math.max(filter.offset, 0) + Math.min(filter.limit, 50));
+      .filter((s) => !filter.orderId || s.orderId === filter.orderId)
+      .filter((s) => !filter.status || s.status === filter.status)
+      .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+  }
+
+  async listShipments(filter: ShipmentFilter): Promise<Shipment[]> {
+    return this.filterShipments(filter).slice(
+      Math.max(filter.offset, 0),
+      Math.max(filter.offset, 0) + Math.min(filter.limit, 100),
+    );
+  }
+
+  async countShipments(
+    filter: Omit<ShipmentFilter, "limit" | "offset">,
+  ): Promise<number> {
+    return this.filterShipments(filter).length;
   }
 
   async updateShipment(

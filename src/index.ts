@@ -1,25 +1,49 @@
 import { createServer } from "node:http";
 import { loadConfig } from "./config.js";
 import { createPool } from "./db/pool.js";
+import { EventConsumer } from "./events/consumer.js";
+import { shippingEventHandler } from "./events/handlers.js";
+import { EventPublisher } from "./events/publisher.js";
+import { stopGrpcServer } from "./grpc/common.js";
+import { startShippingGrpcServer } from "./grpc/shipping-grpc.js";
+import {
+  GrpcOrderSnapshotProvider,
+  InMemoryOrderSnapshotProvider,
+} from "./providers/order-provider.js";
 import { InMemoryShippingStore } from "./repository/in-memory.js";
 import { PostgresShippingRepository } from "./repository/shipping-repository.js";
 import { ShippingService } from "./service/shipping-service.js";
 
-// shipping-service - Phase 2.
-// Transport plan: gRPC server on GRPC_PORT (50060, contracts from the
-// master repo) for service-to-service calls + events via the outbox.
-// The HTTP server here exists only for health/readiness probes; business
-// traffic never arrives over public HTTP (frontend talks GraphQL to the
-// API Gateway only).
-// gRPC surface (planned): QuoteCharge, CreateShipment, AssignDeliveryPerson,
-// UpdateShipmentStatus, GetShipment, ListMyDeliveries, ManageZones/Charges.
-// Without DATABASE_URL the service boots on an in-memory store (dev only).
+// shipping-service - Phase 2, gRPC + events wired.
+// - gRPC ShippingService on GRPC_PORT (50060); HTTP only for health probes.
+// - Order snapshots for CreateShipment come from order-service GetOrder
+//   when ORDER_SERVICE_ADDR is explicitly set; otherwise the in-memory
+//   stub (standalone dev/tests, logged at boot).
+// - Events: Postgres outbox relay with DATABASE_URL + RABBITMQ_URL;
+//   direct publish in in-memory mode; no-op logger without RABBITMQ_URL.
+//   Consumes order.status_changed (shipped safety net) with RABBITMQ_URL.
+// - Without DATABASE_URL the service boots on an in-memory store (dev only).
 const config = loadConfig("shipping-service", 8090);
 const pool = config.databaseUrl ? createPool(config.databaseUrl) : null;
 const store = pool
   ? new PostgresShippingRepository(pool)
   : new InMemoryShippingStore();
-export const shippingService = new ShippingService(store, config.defaultCurrency);
+const publisher = EventPublisher.fromEnv(config.serviceName, config.rabbitmqUrl);
+
+console.log(
+  `[shipping] peer order: ${
+    config.peers.order.configured
+      ? "gRPC (env configured)"
+      : "standalone stub (in-memory order snapshots)"
+  }`,
+);
+
+export const shippingService = new ShippingService(store, config.defaultCurrency, {
+  orderProvider: config.peers.order.configured
+    ? new GrpcOrderSnapshotProvider(config.peers.order.address, config.grpcDeadlineMs)
+    : new InMemoryOrderSnapshotProvider(),
+  eventSink: pool ? undefined : (events) => publisher.publishAll(events),
+});
 
 const server = createServer(async (req, res) => {
   const send = (status: number, body: unknown) => {
@@ -28,7 +52,6 @@ const server = createServer(async (req, res) => {
   };
 
   if (req.url === "/healthz" || req.url === "/health") {
-    // Liveness: process is up. Deliberately does not touch the database.
     return send(200, { status: "ok", service: config.serviceName });
   }
   if (req.url === "/readyz") {
@@ -49,22 +72,46 @@ const server = createServer(async (req, res) => {
   return send(404, { error: "not found" });
 });
 
+const grpcServer = await startShippingGrpcServer(shippingService, config.grpcPort);
+console.log(`[shipping] gRPC ShippingService listening on 0.0.0.0:${grpcServer.port}`);
+
+if (pool && config.rabbitmqUrl) {
+  publisher.startOutboxRelay(pool, config.outboxPollMs);
+} else {
+  console.log(
+    `[shipping] events: ${pool ? "outbox rows accumulate (no RABBITMQ_URL relay)" : "direct publish"}; ` +
+      `broker ${config.rabbitmqUrl ? "configured" : "not configured (no-op logger)"}`,
+  );
+}
+
+let consumer: EventConsumer | null = null;
+if (config.rabbitmqUrl) {
+  consumer = new EventConsumer({
+    url: config.rabbitmqUrl,
+    queue: "shipping-service.events",
+    bindings: ["order.status_changed"],
+    handler: shippingEventHandler(shippingService),
+  });
+  consumer.start().catch((err) => console.error("[shipping] consumer failed to start:", err));
+}
+
 server.listen(config.port, () => {
   console.log(
     `${config.serviceName} listening on :${config.port} (health: /healthz, ` +
-      `grpc planned on :${config.grpcPort}, mode: ${pool ? "postgres" : "in-memory"})`,
+      `grpc :${config.grpcPort}, mode: ${pool ? "postgres" : "in-memory"})`,
   );
 });
 
-// TODO(phase-2): start the gRPC server here once the shipping .proto
-// contracts land in the master repo, and start the outbox relay worker
-// (see src/events). Seed default zones/charges via an admin call, not code.
-
 for (const signal of ["SIGTERM", "SIGINT"] as const) {
   process.on(signal, () => {
-    server.close(() => {
-      if (pool) void pool.end().then(() => process.exit(0));
-      else process.exit(0);
-    });
+    void (async () => {
+      await consumer?.stop().catch(() => undefined);
+      await publisher.stop().catch(() => undefined);
+      await stopGrpcServer(grpcServer.server);
+      server.close(() => {
+        if (pool) void pool.end().then(() => process.exit(0));
+        else process.exit(0);
+      });
+    })();
   });
 }

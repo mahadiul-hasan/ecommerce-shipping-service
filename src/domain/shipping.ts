@@ -11,8 +11,39 @@ export interface DeliveryZone {
   /** District / area names covered by this zone (matched case-insensitively). */
   areas: string[];
   isActive: boolean;
+  /** null = platform zone; set = a store's own zone (proto store_id). */
+  storeId: string | null;
+  divisions: string[];
+  districts: string[];
+  estimatedDaysMin: number;
+  estimatedDaysMax: number;
+  sortOrder: number;
   createdAt: Date;
   updatedAt: Date;
+}
+
+export class NotFoundError extends Error {
+  readonly code = "NOT_FOUND";
+  constructor(message: string) {
+    super(message);
+    this.name = "NotFoundError";
+  }
+}
+
+export class ValidationError extends Error {
+  readonly code = "VALIDATION_ERROR";
+  constructor(message: string) {
+    super(message);
+    this.name = "ValidationError";
+  }
+}
+
+export class ConflictError extends Error {
+  readonly code = "CONFLICT";
+  constructor(message: string) {
+    super(message);
+    this.name = "ConflictError";
+  }
 }
 
 export interface DeliveryCharge {
@@ -36,13 +67,14 @@ export interface DeliveryCharge {
 }
 
 export type ShipmentStatus =
-  | "created"
+  | "created" // proto SHIPMENT_STATUS_PENDING (or ASSIGNED once a rider is set)
   | "picked_up"
   | "in_transit"
   | "out_for_delivery"
   | "delivered"
-  | "failed"
-  | "returned";
+  | "failed" // proto SHIPMENT_STATUS_FAILED_ATTEMPT
+  | "returned"
+  | "cancelled";
 
 /**
  * Allowed status transitions. Anything not listed is rejected.
@@ -50,13 +82,14 @@ export type ShipmentStatus =
  * - delivered / returned are terminal.
  */
 export const SHIPMENT_TRANSITIONS: Record<ShipmentStatus, readonly ShipmentStatus[]> = {
-  created: ["picked_up"],
+  created: ["picked_up", "cancelled"],
   picked_up: ["in_transit", "failed", "returned"],
   in_transit: ["out_for_delivery", "failed", "returned"],
   out_for_delivery: ["delivered", "failed", "returned"],
   failed: ["out_for_delivery", "returned"],
   delivered: [],
   returned: [],
+  cancelled: [],
 };
 
 export function canTransition(from: ShipmentStatus, to: ShipmentStatus): boolean {
@@ -84,6 +117,8 @@ export interface AddressSnapshot {
   city: string;
   district: string;
   postalCode: string | null;
+  division?: string;
+  area?: string;
 }
 
 export interface Shipment {
@@ -99,9 +134,13 @@ export interface Shipment {
    * and never editable by the delivery person.
    */
   codAmountMinor: number;
+  /** Delivery charge quoted server-side at order time, minor units. */
+  deliveryChargeMinor: number;
+  trackingCode: string;
   currency: string;
   status: ShipmentStatus;
   deliveryPersonId: string | null;
+  assignedAt: Date | null;
   createdAt: Date;
   updatedAt: Date;
   deliveredAt: Date | null;
@@ -131,7 +170,7 @@ export interface ChargeQuote {
 
 export function assertValidMoneyMinor(value: number, field: string): void {
   if (!Number.isInteger(value) || value < 0) {
-    throw new Error(`${field} must be a non-negative integer (minor units)`);
+    throw new ValidationError(`${field} must be a non-negative integer (minor units)`);
   }
 }
 
@@ -165,7 +204,7 @@ export function computeQuote(args: {
   const { zone, platformCharge, storeCharge, subtotalMinor } = args;
   const chosen = storeCharge ?? platformCharge;
   if (!chosen) {
-    throw new Error(`No delivery charge configured for zone '${zone.name}'`);
+    throw new ConflictError(`No delivery charge configured for zone '${zone.name}'`);
   }
   if (subtotalMinor !== undefined) assertValidMoneyMinor(subtotalMinor, "subtotalMinor");
   const threshold =
@@ -187,4 +226,23 @@ export function computeQuote(args: {
         : "platform_default",
     freeDeliveryThresholdMinor: threshold,
   };
+}
+
+
+/** True when any destination candidate matches the zone's geography. */
+export function zoneCoversDestination(
+  zone: DeliveryZone,
+  destination: { division?: string; district?: string; area?: string },
+): boolean {
+  const candidates = [destination.area, destination.district, destination.division]
+    .map((c) => c?.trim().toLowerCase())
+    .filter((c): c is string => Boolean(c));
+  if (!candidates.length) return false;
+  const covered = [...zone.areas, ...zone.divisions, ...zone.districts].map((a) =>
+    a.trim().toLowerCase(),
+  );
+  // A zone with no geography listed matches every destination (proto rule:
+  // empty list = matches all).
+  if (!covered.length) return true;
+  return candidates.some((c) => covered.includes(c));
 }
